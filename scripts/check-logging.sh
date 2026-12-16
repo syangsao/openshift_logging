@@ -22,7 +22,13 @@
 #   - Recent collector logs scanned for known error signatures
 #     (schema rejection, rate limiting, TLS failures)
 #
-# Read-only: never creates, patches, or deletes anything.
+# With --export, also captures a read-only diagnostic bundle (CRs, RBAC,
+# storage resources, events, node list, recent collector logs) suitable for
+# offline or remote troubleshooting; credentials are redacted unless
+# --with-secrets is given.
+#
+# Read-only: never creates, patches, or deletes anything (the bundle is
+# written to the local filesystem only).
 #
 # Requirements: oc (logged in, cluster-admin recommended), jq.
 #
@@ -30,6 +36,8 @@
 #             2 = environment problem (cannot reach cluster, missing tool).
 
 set -uo pipefail
+
+SCRIPT_VERSION="1.1.0"
 
 # --------------------------------------------------------------------------
 # Configuration (env vars provide defaults; flags override)
@@ -43,6 +51,14 @@ S3_SECRET_NAME="${S3_SECRET_NAME:-lokistack-s3}"
 COLLECTOR_SA="${COLLECTOR_SA:-logging-collector}"
 MIN_MEM_GIB="${MIN_COLLECTOR_MEMORY_GIB:-8}"
 SKIP_LOG_SCAN=0
+DIAG_REQ=0
+DIAG_DIR="${DIAG_DIR:-}"
+WITH_SECRETS=0
+[[ "${DIAG_WITH_SECRETS:-}" =~ ^[1yYtT] ]] && WITH_SECRETS=1
+DIAG_LOG_LINES="${DIAG_LOG_LINES:-200}"
+[[ "$DIAG_LOG_LINES" =~ ^[0-9]+$ ]] || { echo "error: --diag-log-lines must be a positive integer" >&2; exit 2; }
+BUNDLE_PATH=""
+MANIFEST=""
 
 usage() {
   cat <<EOF
@@ -63,9 +79,16 @@ Options:
       --no-log-scan           Skip scanning collector pod logs
   -h, --help                  Show this help
 
+Diagnostic bundle (--export):
+  --export [DIR]        Capture a read-only diagnostic bundle into DIR
+                        (default: logging-diag-<UTC timestamp>)
+  --with-secrets        Include unredacted S3 credentials in the bundle
+  --diag-log-lines N    Log lines per collector pod in the bundle (default: 200)
+
 Each option also reads its env var counterpart (LOG_NAMESPACE,
 STORAGE_NAMESPACE, LOKISTACK_NAME, CLF_NAME, OBC_NAME, S3_SECRET_NAME,
-COLLECTOR_SA, MIN_COLLECTOR_MEMORY_GIB).
+COLLECTOR_SA, MIN_COLLECTOR_MEMORY_GIB, DIAG_DIR, DIAG_WITH_SECRETS,
+DIAG_LOG_LINES).
 
 Exit codes: 0 = no failures (warnings allowed)
             1 = one or more failures
@@ -82,8 +105,14 @@ while [[ $# -gt 0 ]]; do
     --obc)                  OBC_NAME="$2"; shift 2 ;;
     --secret)               S3_SECRET_NAME="$2"; shift 2 ;;
     --sa)                   COLLECTOR_SA="$2"; shift 2 ;;
-    --min-memory-gi)        MIN_MEM_GIB="$2"; shift 2 ;;
+      --min-memory-gi)        MIN_MEM_GIB="$2"; shift 2 ;;
     --no-log-scan)          SKIP_LOG_SCAN=1; shift ;;
+    --export)
+      DIAG_REQ=1
+      if [[ $# -ge 2 && "$2" != -* ]]; then DIAG_DIR="$2"; shift 2; else shift 1; fi
+      ;;
+    --with-secrets)        WITH_SECRETS=1; shift ;;
+    --diag-log-lines)      DIAG_LOG_LINES="$2"; shift 2 ;;
     -h|--help)              usage; exit 0 ;;
     *) echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -573,9 +602,170 @@ else
 fi
 
 # --------------------------------------------------------------------------
+# Diagnostic bundle export (--export)
+# --------------------------------------------------------------------------
+export_bundle() {
+  local dir="$DIAG_DIR" ok_n fail_n verdict err
+  if [[ -z "$dir" ]]; then
+    dir="logging-diag-$(date -u +%Y%m%d-%H%M%S)"
+  fi
+  if [[ -e "$dir" && -n "$(ls -A "$dir" 2>/dev/null)" ]]; then
+    warn "cannot write diagnostic bundle: '$dir' exists and is not empty — choose another path"
+    return
+  fi
+  if ! mkdir -p "$dir/resources" "$dir/meta" "$dir/logs" 2>/dev/null; then
+    warn "cannot create diagnostic directory '$dir'"
+    return
+  fi
+  BUNDLE_PATH="$dir"
+  MANIFEST="$dir/manifest.txt"
+  : > "$MANIFEST"
+
+  # cap <relative-path> <description> <oc get args...>
+  cap() {
+    local rel="$1" desc="$2"
+    shift 2
+    if err=$(oc "$@" -o yaml 2>&1 >"$dir/$rel"); then
+      printf '[ok]   %s\t%s\n' "$rel" "$desc" >> "$MANIFEST"
+    else
+      printf '[FAIL] %s\t%s\t(%s)\n' "$rel" "$desc" \
+        "$(head -c 160 <<< "$err" | tr '\n' ' ')" >> "$MANIFEST"
+      rm -f "$dir/$rel"
+    fi
+  }
+
+  # --- meta ---
+  cap meta/nodes.yaml "cluster nodes" get nodes
+  if oc get ns "$STORAGE_NS" >/dev/null 2>&1; then
+    cap meta/ns-openshift-storage.yaml "ODF namespace" get ns "$STORAGE_NS"
+  fi
+  cap meta/ns-openshift-logging.yaml "logging namespace" get ns "$LOG_NS"
+
+  # --- core resources ---
+  cap resources/lokistack.yaml "LokiStack CR" get lokistack "$LOKISTACK_NAME" -n "$LOG_NS"
+  cap resources/clusterlogforwarder.yaml "ClusterLogForwarder CR" get clusterlogforwarder "$CLF_NAME" -n "$LOG_NS"
+  cap resources/uiplugin.yaml "Logging UIPlugin CR" get uiplugin logging
+  cap resources/pods.yaml "pods in $LOG_NS" get pods -n "$LOG_NS"
+  cap resources/pvc.yaml "PVCs in $LOG_NS" get pvc -n "$LOG_NS"
+  cap resources/daemonset.yaml "collector DaemonSet" get daemonset "$CLF_NAME" -n "$LOG_NS"
+  cap resources/serviceaccount.yaml "collector service account" get sa "$COLLECTOR_SA" -n "$LOG_NS"
+  cap resources/rolebindings.yaml "namespaced RoleBindings" get rolebinding -n "$LOG_NS"
+  cap resources/roles.yaml "namespaced Roles" get role -n "$LOG_NS"
+  cap resources/events.yaml "events in $LOG_NS" get events -n "$LOG_NS" --sort-by=.lastTimestamp
+  cap resources/storageclasses.yaml "all StorageClasses" get sc
+  if oc get ns "$STORAGE_NS" >/dev/null 2>&1; then
+    cap resources/noobaa.yaml "NooBaa CR" get noobaa noobaa -n "$STORAGE_NS"
+    cap resources/backingstores.yaml "BackingStore(s)" get backingstore -n "$STORAGE_NS"
+    cap resources/storagecluster.yaml "StorageCluster CR" get storagecluster ocs-storagecluster -n "$STORAGE_NS"
+    cap resources/objectbucketclaim.yaml "ObjectBucketClaim" get objectbucketclaim "$OBC_NAME" -n "$LOG_NS"
+    cap resources/obc-configmap.yaml "bucket ConfigMap" get configmap "$OBC_NAME" -n "$LOG_NS"
+  fi
+
+  # --- S3 credential secret (redacted unless --with-secrets) ---
+  local sec_j
+  if sec_j=$(oc get secret "$S3_SECRET_NAME" -n "$LOG_NS" -o json 2>/dev/null) && [[ -n "$sec_j" ]]; then
+    if (( WITH_SECRETS )); then
+      jq '.' <<< "$sec_j" > "$dir/resources/secret-$S3_SECRET_NAME.json"
+    else
+      jq 'if .data then .data |= with_entries(
+             if (.key | test("access_key")) then .value = "<REDACTED>" else . end
+           ) else . end' <<< "$sec_j" > "$dir/resources/secret-$S3_SECRET_NAME.json"
+    fi
+    printf '[ok]   resources/secret-%s.json\tS3 credential secret (%s)\n' "$S3_SECRET_NAME" \
+      "$( (( WITH_SECRETS )) && echo 'clear-text' || echo 'access_key_* redacted')" >> "$MANIFEST"
+  else
+    printf '[FAIL] resources/secret-%s.json\tS3 credential secret\t(not found or no access)\n' \
+      "$S3_SECRET_NAME" >> "$MANIFEST"
+  fi
+
+  # --- filtered inventory captures (JSON) ---
+  local crb_j csv_j
+  if crb_j=$(oc get clusterrolebinding -o json 2>/dev/null); then
+    if jq --arg sa "$COLLECTOR_SA" '{apiVersion:"v1",kind:"ClusterRoleBinding",items:[
+          .items[] | select(
+            ((.roleRef.name // "") | test("logging|loki|collect-"))
+            or ((([.subjects[]?.name] // []) | index($sa)) != null)
+          )]}' <<< "$crb_j" > "$dir/resources/clusterrolebindings.json" 2>/dev/null; then
+      printf '[ok]   resources/clusterrolebindings.json\tClusterRoleBindings referencing logging/collector\n' >> "$MANIFEST"
+    else
+      printf '[FAIL] resources/clusterrolebindings.json\tfiltered ClusterRoleBindings\t(jq failed)\n' >> "$MANIFEST"
+      rm -f "$dir/resources/clusterrolebindings.json"
+    fi
+  else
+    printf '[FAIL] resources/clusterrolebindings.json\tfiltered ClusterRoleBindings\t(oc get failed)\n' >> "$MANIFEST"
+  fi
+  if csv_j=$(oc get csv -A -o json 2>/dev/null); then
+    if jq '{apiVersion:"v1",kind:"List",items:[
+          .items[] | select(.metadata.name | test("cluster-logging|loki|cluster-observability"))
+        ]}' <<< "$csv_j" > "$dir/resources/csvs-logging.json" 2>/dev/null; then
+      printf '[ok]   resources/csvs-logging.json\tlogging-related operator CSVs\n' >> "$MANIFEST"
+    else
+      printf '[FAIL] resources/csvs-logging.json\tfiltered CSVs\t(jq failed)\n' >> "$MANIFEST"
+      rm -f "$dir/resources/csvs-logging.json"
+    fi
+  else
+    printf '[FAIL] resources/csvs-logging.json\tfiltered CSVs\t(oc get failed)\n' >> "$MANIFEST"
+  fi
+
+  # --- collector pod logs ---
+  local dsj sel pjs pod n=0
+  if dsj=$(oc get daemonset "$CLF_NAME" -n "$LOG_NS" -o json 2>/dev/null) && [[ -n "$dsj" ]]; then
+    sel=$(jq -r '.spec.selector.matchLabels | to_entries | map("\(.key)=\(.value)") | join(",")' <<< "$dsj")
+    pjs=$(oc get pods -n "$LOG_NS" -l "$sel" -o json 2>/dev/null)
+    while IFS= read -r pod; do
+      [[ -z "$pod" ]] && continue
+      if oc logs -n "$LOG_NS" "$pod" --tail="$DIAG_LOG_LINES" > "$dir/logs/$pod.log" 2>&1; then
+        printf '[ok]   logs/%s.log\tlast %s lines\n' "$pod" "$DIAG_LOG_LINES" >> "$MANIFEST"
+      else
+        printf '[FAIL] logs/%s.log\tcollector log capture\t(logs unavailable)\n' "$pod" >> "$MANIFEST"
+        rm -f "$dir/logs/$pod.log"
+      fi
+      n=$((n + 1))
+      (( n >= 5 )) && break
+    done < <(jq -r '.items[]? | select(.status.phase == "Running") | .metadata.name' <<< "$pjs" 2>/dev/null)
+  fi
+
+  # --- summary + manifest tally ---
+  ok_n=$(grep -c '^\[ok\]' "$MANIFEST" || true)
+  fail_n=$(grep -c '^\[FAIL\]' "$MANIFEST" || true)
+  if (( FAIL > 0 )); then verdict="FAILED"; elif (( WARN > 0 )); then verdict="OK with warnings"; else verdict="OK"; fi
+  {
+    echo "OpenShift Logging diagnostic bundle"
+    echo "==================================="
+    echo "generated:      $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    echo "script:         check-logging.sh v$SCRIPT_VERSION"
+    echo "cluster api:    $(oc whoami --show-server 2>/dev/null || echo unknown)"
+    echo "user:           $(oc whoami 2>/dev/null || echo unknown)"
+    echo "kube context:   $(oc config current-context 2>/dev/null || echo unknown)"
+    echo "health check:   $PASS passed, $WARN warnings, $FAIL failed -> $verdict"
+    if (( WITH_SECRETS )); then
+      echo "credentials:    INCLUDED IN CLEAR TEXT (--with-secrets)"
+    else
+      echo "credentials:    redacted (access_key_* masked)"
+    fi
+    echo "collector logs: last $DIAG_LOG_LINES lines per pod (max 5 pods)"
+    echo "captures:       $ok_n ok, $fail_n failed — see manifest.txt"
+  } > "$dir/summary.txt"
+
+  if (( fail_n > 0 )); then
+    warn "diagnostic bundle written to '$dir' but $fail_n of $((ok_n + fail_n)) captures failed — see '$dir/manifest.txt'"
+  elif (( WITH_SECRETS )); then
+    pass "diagnostic bundle written to '$dir' ($ok_n captures; WARNING: credentials included in clear text)"
+  else
+    pass "diagnostic bundle written to '$dir' ($ok_n captures; credentials redacted)"
+  fi
+}
+
+# --------------------------------------------------------------------------
 # Summary
 # --------------------------------------------------------------------------
+if (( DIAG_REQ )); then
+  section "11. Diagnostic bundle"
+  export_bundle
+fi
+
 printf '\n%sSummary:%s %d passed, %d warnings, %d failed\n' "$C_BOLD" "$C_OFF" "$PASS" "$WARN" "$FAIL"
+[[ -n "$BUNDLE_PATH" ]] && printf '  bundle : %s\n' "$BUNDLE_PATH"
 if (( FAIL > 0 )); then
   printf '%sVerdict: FAILED%s — the logging stack is incomplete or unhealthy; see the [FAIL] lines above.\n' "$C_FAIL" "$C_OFF"
   exit 1

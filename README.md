@@ -601,8 +601,35 @@ Options (each also reads its environment variable):
 | `--sa` | `COLLECTOR_SA` | `logging-collector` |
 | `--min-memory-gi` | `MIN_COLLECTOR_MEMORY_GIB` | `8` |
 | `--no-log-scan` | — | off |
+| `--export [DIR]` | `DIAG_DIR` | off (auto-named `logging-diag-<UTC timestamp>`) |
+| `--with-secrets` | `DIAG_WITH_SECRETS` | off |
+| `--diag-log-lines N` | `DIAG_LOG_LINES` | `200` |
 
 Exit codes: `0` = no failures (warnings allowed), `1` = one or more failures, `2` = cannot run (not logged in, `oc`/`jq` missing). That makes it usable as a cron job or CI gate; set `NO_COLOR=1` for plain output.
+
+### Capturing a diagnostic bundle
+
+`--export` snapshots the whole logging configuration — CRs, RBAC, storage resources, operator CSVs, events, the node list, and recent collector logs — into one directory you can copy to another machine and troubleshoot offline, or generate from a jump box pointed at the problem cluster:
+
+```bash
+./scripts/check-logging.sh --export ./diag-$(date +%F)
+```
+
+Bundle layout:
+
+```text
+diag-2026-12-16/
+├── summary.txt      # when/where generated, health-check verdict, credential handling
+├── manifest.txt     # every capture: [ok] or [FAIL] + why
+├── meta/            # nodes, namespaces, oc version, kube context
+├── resources/       # LokiStack, ClusterLogForwarder, UIPlugin, OBC + bucket CM,
+│                    # NooBaa, BackingStores, StorageCluster, StorageClasses, PVCs,
+│                    # pods, DaemonSet, service account, rolebindings, filtered
+│                    # CSVs & ClusterRoleBindings, events
+└── logs/            # last N lines per collector pod (--diag-log-lines, max 5 pods)
+```
+
+S3 access keys are redacted (`<REDACTED>`) by default — endpoint, bucket name, and every other setting are kept verbatim, which is usually what remote troubleshooting needs anyway. `--with-secrets` includes live credentials in clear text; only use it where you control the destination. The bundle is plain YAML/JSON/text, so it stays readable long after the incident, and the health verdict travels with it in `summary.txt`.
 
 Sample output (abbreviated):
 
