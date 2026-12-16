@@ -348,11 +348,20 @@ spec:
     global:
       retention:
         days: 3
+      ingestion:
+        # Increase from the ~7.8 MB/s default — too low for clusters with
+        # high log volume, causes 429 rate-limit errors during catch-up.
+        ingestionRate: 50
+        ingestionBurstSize: 100
   size: 1x.small
   storageClassName: nfs-csi
   storage:
     schemas:
-    - effectiveDate: "2026-09-29"
+    # effectiveDate MUST be on or before the oldest log timestamp you want to
+    # keep. The systemd journal retains entries from node boot (often days
+    # back). If this date is later, Loki rejects old entries with
+    # "no schema config found for time" and the collector drops them.
+    - effectiveDate: "2026-09-01"
       version: v13
     secret:
       name: lokistack-s3
@@ -602,11 +611,17 @@ Verdict: OK with warnings — the stack is installed; review the [WARN] lines fo
 
 **Fix:** Set `managementState: Unmanaged` on the ClusterLogForwarder and patch the DaemonSet to 8Gi (see Step 10).
 
-### Collector Gets 500 Errors from Loki Ingesters
+### Collector Gets 500 / "no schema config found for time" Errors
 
-**Cause:** The collector is replaying old log entries with timestamps before the LokiStack schema's `effectiveDate`. The ingester rejects them with "no schema config found for time".
+**Cause:** The LokiStack schema's `effectiveDate` is later than the oldest log timestamp being ingested. The systemd journal retains entries from node boot (often days back), so if `effectiveDate` is set to "today", all older journal entries are rejected with `no schema config found for time`.
 
-**Fix:** Delete the collector pods to reset their file offsets (see Step 11). New pods start from the current position.
+**Fix:** Set `spec.storage.schemas[0].effectiveDate` on the LokiStack to a date on or before the oldest log you want to keep (see Step 7). You cannot change it retroactively — delete and recreate the LokiStack. Then delete the collector pods so they re-read against the new schema (see Step 11).
+
+### Collector Gets 429 / "ingestion rate limit exceeded" Errors
+
+**Cause:** The LokiStack's default ingestion rate limit (~7.8 MB/sec for `1x.small`) is too low for clusters with high log volume, especially when the collector is catching up on a backlog after a restart.
+
+**Fix:** Increase `spec.limits.global.ingestion.ingestionRate` (in MB) and `ingestionBurstSize` on the LokiStack (see Step 7). For example, set `ingestionRate: 50` and `ingestionBurstSize: 100`.
 
 ### NooBaa BackingStore Stuck in "Creating"
 

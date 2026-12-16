@@ -8,11 +8,16 @@ spec:
     global:
       retention:
         days: 3
+      ingestion:
+        # Increase from the ~7.8 MB/s default to avoid 429 rate-limit errors
+        ingestionRate: 50
+        ingestionBurstSize: 100
   size: 1x.small
   storageClassName: nfs-csi
   storage:
     schemas:
-    - effectiveDate: "2026-09-29"
+    # effectiveDate must be on/before the oldest log timestamp (journal retains from boot)
+    - effectiveDate: "2026-09-01"
       version: v13
     secret:
       name: lokistack-s3
