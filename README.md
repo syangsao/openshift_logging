@@ -534,6 +534,28 @@ Refresh the web console and navigate to **Observe → Logs**. You can also view 
 
 It follows the [OpenShift Logging 6.7](https://docs.redhat.com/en/documentation/red_hat_openshift_logging/6.7) install and troubleshooting guidance, which warns that misconfigured logging often fails *silently*: the LokiStack reports `Ready` while pods stay `Pending`, or logs are dropped without errors. The script targets exactly those failure modes. `WARN` means a best-practice or tuning gap; `FAIL` means the stack is broken or incomplete.
 
+### Quick start
+
+```bash
+# 1. Be logged into the target cluster
+oc whoami
+
+# 2. Run the check (needs jq; read-only, safe to run anytime)
+./scripts/check-logging.sh
+
+# 3. Read the verdict
+echo $?   # 0 = healthy (warnings allowed) · 1 = failures found · 2 = cannot run
+```
+
+On a healthy stack the last lines read:
+
+```text
+Summary: 32 passed, 1 warnings, 0 failed
+Verdict: OK with warnings — the stack is installed; review the [WARN] lines for tuning or best-practice gaps.
+```
+
+Every `[FAIL]` line names the exact resource that is broken or missing. Work down the list top-to-bottom — the checks follow the install order (operators → storage → LokiStack → collector RBAC → console plugin) — fix, then re-run.
+
 ### What it checks
 
 | # | Check | Basis |
