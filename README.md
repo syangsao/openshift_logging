@@ -2,6 +2,8 @@
 
 This repo documents the step-by-step process for installing and configuring Red Hat OpenShift Logging 6.6 with a LokiStack that stores log data in OpenShift Data Foundation (ODF) NooBaa object storage, using a dedicated ~100GiB bucket.
 
+A read-only health-check script ([`scripts/check-logging.sh`](scripts/check-logging.sh)) verifies the full installation against the [Red Hat OpenShift Logging 6.7](https://docs.redhat.com/en/documentation/red_hat_openshift_logging/6.7) install and troubleshooting best practices — see [Verifying the installation](#verifying-the-installation).
+
 ## Architecture
 
 ```mermaid
@@ -517,6 +519,74 @@ oc get consoles.operator.openshift.io cluster -o jsonpath='{.spec.plugins}{"\n"}
 
 Refresh the web console and navigate to **Observe → Logs**. You can also view aggregated logs for individual pods on the pod's detail page under the **Aggregated Logs** tab.
 
+## Verifying the installation
+
+[`scripts/check-logging.sh`](scripts/check-logging.sh) is a read-only health check that walks the entire stack this guide builds — operators, object storage, LokiStack, collector RBAC, ClusterLogForwarder, PVCs, and the console plugin — and reports `[ OK ]` / `[WARN]` / `[FAIL]` per item, ending with a verdict and exit code.
+
+It follows the [OpenShift Logging 6.7](https://docs.redhat.com/en/documentation/red_hat_openshift_logging/6.7) install and troubleshooting guidance, which warns that misconfigured logging often fails *silently*: the LokiStack reports `Ready` while pods stay `Pending`, or logs are dropped without errors. The script targets exactly those failure modes. `WARN` means a best-practice or tuning gap; `FAIL` means the stack is broken or incomplete.
+
+### What it checks
+
+| # | Check | Basis |
+|---|-------|-------|
+| 1 | Operators installed, CSVs `Succeeded` (Logging + Loki required; Cluster Observability Operator warned if absent) | Step 1 |
+| 2 | `openshift-logging` namespace exists | — |
+| 3 | LokiStack CR: size, StorageClass provisioner (block-storage advisory), schema `effectiveDate` not in the future, retention and ingestion-rate limits, Ready/Available/Degraded conditions, all `lokistack-*` pods ready | Step 7; 6.7 *Verify cluster prerequisites* |
+| 4 | S3 credential secret complete (`access_key_id`, `access_key_secret`, `bucketnames`, `endpoint`, `forcepathstyle`) | Step 6 |
+| 5 | NooBaa `Ready`, BackingStores `Ready`, ObjectBucketClaim `Bound`, bucket ConfigMap present | Steps 3–5 |
+| 6 | Collector service account plus the four ClusterRoleBindings | Step 8 |
+| 7 | ClusterLogForwarder conditions, lokiStack output, pipeline input coverage, collector DaemonSet readiness, memory limit (default ≥ 8Gi), restart counts | Steps 9–10 |
+| 8 | All PVCs in `openshift-logging` `Bound` — Pending PVCs are the classic silent failure | 6.7 *Troubleshoot the installation* |
+| 9 | UIPlugin reconciled and registered in the console plugins list | Step 13 |
+| 10 | Recent collector logs (last 200 lines, up to 3 pods) scanned for known error signatures: `no schema config found`, 429/rate-limit, certificate verify failed, connection errors | 6.7 troubleshooting chapters |
+
+The script does not validate the S3 credentials themselves (that would require live storage calls). If the stack is otherwise healthy but logs are dropped, check the bucket permissions per the 6.7 docs: `ListBucket`, `PutObject`, `GetObject`, `DeleteObject`, `Get/PutObjectTagging`.
+
+### Requirements
+
+- `oc` logged in with cluster-admin rights — the script is read-only and never creates, patches, or deletes anything
+- `jq`
+
+### Usage
+
+```bash
+# Defaults match the resource names used by this repo
+./scripts/check-logging.sh
+
+# Override names, or skip the collector log scan
+./scripts/check-logging.sh --namespace openshift-logging --lokistack lokistack --no-log-scan
+```
+
+Options (each also reads its environment variable):
+
+| Flag | Env var | Default |
+|------|---------|---------|
+| `-n, --namespace` | `LOG_NAMESPACE` | `openshift-logging` |
+| `--storage-namespace` | `STORAGE_NAMESPACE` | `openshift-storage` |
+| `--lokistack` | `LOKISTACK_NAME` | `lokistack` |
+| `--clf` | `CLF_NAME` | `instance` |
+| `--obc` | `OBC_NAME` | `loki-bucket-odf` |
+| `--secret` | `S3_SECRET_NAME` | `lokistack-s3` |
+| `--sa` | `COLLECTOR_SA` | `logging-collector` |
+| `--min-memory-gi` | `MIN_COLLECTOR_MEMORY_GIB` | `8` |
+| `--no-log-scan` | — | off |
+
+Exit codes: `0` = no failures (warnings allowed), `1` = one or more failures, `2` = cannot run (not logged in, `oc`/`jq` missing). That makes it usable as a cron job or CI gate; set `NO_COLOR=1` for plain output.
+
+Sample output (abbreviated):
+
+```text
+== 3. LokiStack
+  [ OK ] LokiStack 'lokistack' exists
+        size: 1x.small
+  [WARN] StorageClass 'nfs-csi' provisioner 'kubernetes.io/nfs-subdir-external-provisioner' is not block storage — 6.7 docs recommend block storage for Loki performance (acceptable for lab use)
+  [ OK ] schema v13 effectiveDate 2026-09-01 is in the past (old logs accepted)
+  ...
+  [ OK ] all 3 LokiStack pods ready (0 container restarts total)
+
+Summary: 32 passed, 1 warnings, 0 failed
+Verdict: OK with warnings — the stack is installed; review the [WARN] lines for tuning or best-practice gaps.
+```
 
 ## Troubleshooting
 
@@ -589,6 +659,9 @@ oc delete pv noobaa-db-local-pv noobaa-db-local-pv-2 noobaa-backing-store-pv
 
 ## References
 
-- [Red Hat OpenShift Logging 6.6 Install Guide](https://docs.redhat.com/en/documentation/red_hat_openshift_logging/6.6/html-single/install/index)
+- [Red Hat OpenShift Logging 6.7 documentation](https://docs.redhat.com/en/documentation/red_hat_openshift_logging/6.7)
+  - [Verify cluster prerequisites for logging](https://docs.redhat.com/en/documentation/red_hat_openshift_logging/6.7/install-verify_cluster_prerequisites)
+  - [Enable the Logs tab in the web console](https://docs.redhat.com/en/documentation/red_hat_openshift_logging/6.7/install-enable_the_logs_tab_in_the_web_console)
+  - [Troubleshoot the installation](https://docs.redhat.com/en/documentation/red_hat_openshift_logging/6.7/troubleshoot-troubleshoot_installation)
 - [Fabio Reis: OpenShift Observability - Configuring Logging](https://fabreur.medium.com/openshift-observability-configuring-logging-1b149ecd25c7)
 - [LokiStack Sizing Guide (OCP 4.10+)](https://docs.redhat.com/en/documentation/openshift_container_platform/latest/html/logging/cluster-logging-loki)
